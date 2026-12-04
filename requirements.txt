@@ -1,5 +1,1 @@
-streamlit
-yfinance
-pandas
-numpy
-matplotlib
+pip install streamlit yfinance pandas numpy plotly requests
