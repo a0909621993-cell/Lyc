@@ -167,8 +167,9 @@ def fetch_wikipedia_company_nature(
   is_tw = upper_sym.endswith(".TW") or upper_sym.endswith(".TWO")
   clean_code = upper_sym.split(".")[0]
 
-  def clean_company_name(raw_name: str) -> str:
-    if not raw_name:
-      return ""
     cleaned = re.sub(
-        r"(股份有限公司|有限公司|控股|集團|,?\s*Inc\.?|,?\s*Corp\.?
+        r"(股份有限公司|有限公司|控股|集團|,?\s*Inc\.?|,?\s*Corp\.?|,?\s*Corporation|,?\s*Ltd\.?|,?\s*Limited|,?\s*Co\.?|,?\s*PLC|,?\s*N\.V\.?)",
+        "",
+        raw_name,
+        flags=re.IGNORECASE,
+    )
