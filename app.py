@@ -1,23 +1,26 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 import time
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import requests
 import streamlit as st
 import yfinance as yf
 
 st.set_page_config(
-    page_title="股票基本面、布林通道與當日波動分析",
+    page_title="股票基本面、布林通道、三大法人與當日波動分析",
     layout="wide",
 )
-st.title("📈 股票基本面 × 布林通道預估 × 當日波動圖")
+st.title("📈 股票基本面 × 布林通道預估 × 三大法人 × 當日互動波動圖")
 
 # --- 側邊欄參數設定 ---
 with st.sidebar:
   st.header("⚙️ 參數設定")
   tickers_input = st.text_input(
       "股票代號（以逗號分隔）",
-      value="2330.TW, SPY, NVDA",
+      value="2330.TW, 2454.TW, SPY, NVDA",
+      help="台股上市請加 .TW、上櫃請加 .TWO（支援三大法人查詢）；美股請直接輸入代號。",
   )
   start_date = st.date_input("歷史區間開始日期", value=datetime(2024, 1, 1))
   use_today = st.checkbox("歷史區間結束日期使用今天", value=True)
@@ -32,6 +35,12 @@ with st.sidebar:
       max_value=500,
       value=252,
   )
+  chart_style = st.radio(
+      "互動圖表價格呈現方式",
+      options=["K線圖 (Candlestick)", "收盤價折線圖 (Line)"],
+      index=0,
+      horizontal=False,
+  )
   intraday_interval = st.selectbox(
       "當日波動圖時間顆粒",
       options=["5m", "1m", "15m", "30m"],
@@ -45,6 +54,13 @@ with st.sidebar:
       value=3.0,
       step=0.5,
       help="當（當日最高價 - 當日最低價）/ 當日最低價 達此百分比時，顯示盤中波動提醒。",
+  )
+  inst_days = st.slider(
+      "三大法人查詢天數（僅台股）",
+      min_value=5,
+      max_value=60,
+      value=20,
+      step=5,
   )
   run_btn = st.button(
       "🚀 開始分析",
@@ -136,6 +152,76 @@ def download_intraday_data(
     except Exception:
       continue
   return pd.DataFrame(), "無分時資料"
+
+
+@st.cache_data(ttl=3600)
+def get_institutional_investors(
+    ticker_symbol: str, lookback_days: int = 20
+) -> tuple[pd.DataFrame, str]:
+  """串接 FinMind API 抓取台股三大法人買賣超資訊（單位：張）"""
+  upper_sym = ticker_symbol.strip().upper()
+  if not (upper_sym.endswith(".TW") or upper_sym.endswith(".TWO")):
+    return pd.DataFrame(), "非台股代號（僅 .TW / .TWO 支援三大法人查詢）"
+
+  stock_id = upper_sym.split(".")[0]
+  # 往前多抓日曆天以確保涵蓋足夠交易日
+  query_start = (datetime.today() - timedelta(days=int(lookback_days * 2.2) + 10)).strftime("%Y-%m-%d")
+
+  url = "https://api.finmindtrade.com/api/v4/data"
+  params = {
+      "dataset": "TaiwanStockInstitutionalInvestorsBuySell",
+      "data_id": stock_id,
+      "start_date": query_start,
+  }
+
+  try:
+    resp = requests.get(url, params=params, timeout=12)
+    resp.raise_for_status()
+    payload = resp.json()
+    raw_data = payload.get("data", [])
+    if not raw_data:
+      return pd.DataFrame(), f"查無 {stock_id} 近期三大法人資料（可能為 ETF 特殊格式或 API 暫無回傳）"
+
+    raw_df = pd.DataFrame(raw_data)
+    raw_df["net_shares"] = pd.to_numeric(raw_df["buy"], errors="coerce").fillna(0) - pd.to_numeric(
+        raw_df["sell"], errors="coerce"
+    ).fillna(0)
+
+    # 歸類三大法人名稱
+    def map_investor_group(name: str) -> str:
+      if "Foreign" in name:
+        return "外資"
+      if "Investment_Trust" in name:
+        return "投信"
+      if "Dealer" in name:
+        return "自營商"
+      return "其他"
+
+    raw_df["法人類別"] = raw_df["name"].apply(map_investor_group)
+    pivot_df = (
+        raw_df.pivot_table(
+            index="date",
+            columns="法人類別",
+            values="net_shares",
+            aggfunc="sum",
+            fill_value=0,
+        )
+        .sort_index()
+    )
+
+    for col in ["外資", "投信", "自營商"]:
+      if col not in pivot_df.columns:
+        pivot_df[col] = 0.0
+
+    # 股數換算為「張」（1 張 = 1,000 股）
+    result_df = (pivot_df[["外資", "投信", "自營商"]] / 1000.0).round(1)
+    result_df["三大法人合計"] = result_df.sum(axis=1).round(1)
+    result_df = result_df.tail(lookback_days)
+    result_df.index.name = "日期"
+
+    return result_df, f"資料來源：FinMind（單位：張，近 {len(result_df)} 個交易日）"
+  except Exception as e:
+    return pd.DataFrame(), f"三大法人資料連線異常：{e}"
 
 
 @st.cache_data(ttl=3600)
@@ -368,34 +454,226 @@ def evaluate_intraday_alert(
   }
 
 
-def render_bollinger_chart(
-    ticker_symbol: str, calc_df: pd.DataFrame, window: int, end_label: str
+def render_institutional_section(
+    ticker_symbol: str, inst_df: pd.DataFrame, inst_desc: str
 ):
-  """繪製歷史股價與布林通道高低點預估圖"""
-  fig, ax = plt.subplots(figsize=(14, 4.8))
-  ax.plot(calc_df.index, calc_df["Close"], label="Close Price", color="black", alpha=0.75)
+  """繪製三大法人買賣超互動圖表與明細表（Plotly）"""
+  st.markdown(f"#### 🏦 {ticker_symbol} 三大法人買賣超動向（{inst_desc}）")
 
-  if {"SMA", "Estimated_High", "Estimated_Low"}.issubset(calc_df.columns):
-    ax.plot(calc_df.index, calc_df["SMA"], label=f"{window}-Day SMA", color="blue", linestyle="--")
-    ax.plot(calc_df.index, calc_df["Estimated_High"], label="Estimated High (+2SD)", color="red", alpha=0.65)
-    ax.plot(calc_df.index, calc_df["Estimated_Low"], label="Estimated Low (-2SD)", color="green", alpha=0.65)
-    ax.fill_between(
-        calc_df.index,
-        calc_df["Estimated_High"],
-        calc_df["Estimated_Low"],
-        color="gray",
-        alpha=0.15,
-        label="95% Volatility Range",
+  if inst_df is None or inst_df.empty:
+    st.info(inst_desc)
+    return
+
+  latest_date = inst_df.index[-1]
+  latest_row = inst_df.iloc[-1]
+  period_sum = inst_df.sum()
+
+  c1, c2, c3, c4 = st.columns(4)
+  c1.metric(
+      f"外資（{latest_date}）",
+      f"{latest_row['外資']:+,.1f} 張",
+      f"區間累計 {period_sum['外資']:+,.1f} 張",
+      delta_color="inverse",  # 台股習慣紅買綠賣
+  )
+  c2.metric(
+      f"投信（{latest_date}）",
+      f"{latest_row['投信']:+,.1f} 張",
+      f"區間累計 {period_sum['投信']:+,.1f} 張",
+      delta_color="inverse",
+  )
+  c3.metric(
+      f"自營商（{latest_date}）",
+      f"{latest_row['自營商']:+,.1f} 張",
+      f"區間累計 {period_sum['自營商']:+,.1f} 張",
+      delta_color="inverse",
+  )
+  c4.metric(
+      f"三大法人合計（{latest_date}）",
+      f"{latest_row['三大法人合計']:+,.1f} 張",
+      f"區間累計 {period_sum['三大法人合計']:+,.1f} 張",
+      delta_color="inverse",
+  )
+
+  fig = go.Figure()
+  investor_styles = [
+      ("外資", "#2563eb"),
+      ("投信", "#f59e0b"),
+      ("自營商", "#8b5cf6"),
+  ]
+  for name, color in investor_styles:
+    fig.add_trace(
+        go.Bar(
+            x=inst_df.index,
+            y=inst_df[name],
+            name=name,
+            marker_color=color,
+            hovertemplate=f"日期：%{{x}}<br>{name}：%{{y:+,.1f}} 張<extra></extra>",
+        )
     )
 
-  ax.set_title(f"{ticker_symbol} High & Low Estimation Model ({end_label})", fontsize=13)
-  ax.set_xlabel("Date")
-  ax.set_ylabel("Price")
-  ax.legend(loc="upper left")
-  ax.grid(True, alpha=0.3)
-  plt.tight_layout()
-  st.pyplot(fig)
-  plt.close(fig)
+  fig.add_trace(
+      go.Scatter(
+          x=inst_df.index,
+          y=inst_df["三大法人合計"],
+          name="三大法人合計",
+          mode="lines+markers",
+          line=dict(color="#ef4444", width=2.2),
+          marker=dict(size=6),
+          hovertemplate="日期：%{x}<br>三大法人合計：%{y:+,.1f} 張<extra></extra>",
+      )
+  )
+
+  fig.add_hline(y=0, line_width=1, line_dash="dash", line_color="gray")
+  fig.update_layout(
+      title=f"{ticker_symbol} 近 {len(inst_df)} 個交易日三大法人買賣超（張）",
+      barmode="group",
+      xaxis_title="交易日期",
+      yaxis_title="買賣超（張）",
+      hovermode="x unified",
+      height=400,
+      margin=dict(l=20, r=20, t=50, b=20),
+      legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+  )
+  fig.update_xaxes(type="category")
+  st.plotly_chart(fig, use_container_width=True)
+
+  col_exp, col_dl = st.columns([3, 1])
+  with col_exp:
+    with st.expander(f"檢視 {ticker_symbol} 三大法人每日買賣超明細（張）"):
+      st.dataframe(inst_df.iloc[::-1], use_container_width=True)
+  with col_dl:
+    st.download_button(
+        f"📥 匯出 {ticker_symbol} 三大法人 (CSV)",
+        data=inst_df.to_csv().encode("utf-8-sig"),
+        file_name=f"{ticker_symbol}_三大法人買賣超.csv",
+        mime="text/csv",
+        key=f"dl_inst_{ticker_symbol}",
+        use_container_width=True,
+    )
+
+
+def render_bollinger_chart(
+    ticker_symbol: str,
+    calc_df: pd.DataFrame,
+    window: int,
+    end_label: str,
+    use_candlestick: bool = True,
+):
+  """使用 Plotly 繪製互動式歷史 K 線 / 收盤價與布林通道高低點預估圖"""
+  date_labels = calc_df.index.strftime("%Y-%m-%d")
+  has_volume = "Volume" in calc_df.columns and calc_df["Volume"].fillna(0).sum() > 0
+
+  fig = make_subplots(
+      rows=2 if has_volume else 1,
+      cols=1,
+      shared_xaxes=True,
+      vertical_spacing=0.06,
+      row_heights=[0.76, 0.24] if has_volume else [1.0],
+  )
+
+  # 布林通道先畫，讓 K 線疊在上方更清晰
+  if {"SMA", "Estimated_High", "Estimated_Low"}.issubset(calc_df.columns):
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=calc_df["Estimated_High"],
+            name="預估壓力高點 (+2SD)",
+            mode="lines",
+            line=dict(color="rgba(220, 38, 38, 0.75)", width=1.4),
+            hovertemplate="預估高點 (+2SD)：%{y:.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=calc_df["Estimated_Low"],
+            name="預估支撐低點 (-2SD)",
+            mode="lines",
+            line=dict(color="rgba(22, 163, 74, 0.75)", width=1.4),
+            fill="tonexty",
+            fillcolor="rgba(148, 163, 184, 0.16)",
+            hovertemplate="預估低點 (-2SD)：%{y:.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=calc_df["SMA"],
+            name=f"{window}日均線 (SMA)",
+            mode="lines",
+            line=dict(color="#2563eb", width=1.5, dash="dash"),
+            hovertemplate=f"SMA({window})：%{{y:.2f}}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+  if use_candlestick and {"Open", "High", "Low", "Close"}.issubset(calc_df.columns):
+    fig.add_trace(
+        go.Candlestick(
+            x=date_labels,
+            open=calc_df["Open"],
+            high=calc_df["High"],
+            low=calc_df["Low"],
+            close=calc_df["Close"],
+            name="日 K 線",
+            increasing_line_color="#ef4444",  # 紅漲
+            decreasing_line_color="#22c55e",  # 綠跌
+        ),
+        row=1,
+        col=1,
+    )
+  else:
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=calc_df["Close"],
+            name="收盤價",
+            mode="lines",
+            line=dict(color="#111827", width=1.8),
+            hovertemplate="收盤價：%{y:.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+  if has_volume:
+    vol_colors = np.where(
+        calc_df["Close"] >= calc_df["Open"]
+        if "Open" in calc_df.columns
+        else calc_df["Close"].diff().fillna(0) >= 0,
+        "rgba(239, 68, 68, 0.6)",
+        "rgba(34, 197, 94, 0.6)",
+    )
+    fig.add_trace(
+        go.Bar(
+            x=date_labels,
+            y=calc_df["Volume"].fillna(0),
+            name="成交量",
+            marker_color=vol_colors,
+            hovertemplate="成交量：%{y:,.0f}<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.update_yaxes(title_text="成交量", row=2, col=1)
+
+  fig.update_layout(
+      title=f"{ticker_symbol} 歷史走勢與布林通道預估模型（截至 {end_label}）",
+      yaxis_title="價格",
+      hovermode="x unified",
+      xaxis_rangeslider_visible=False,
+      height=540 if has_volume else 430,
+      margin=dict(l=20, r=20, t=55, b=20),
+      legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+  )
+  # 類別型 X 軸可自動跳過週末與休市日空隙，且保留精確日期字串
+  fig.update_xaxes(type="category", nticks=12)
+  st.plotly_chart(fig, use_container_width=True, key=f"bb_plotly_{ticker_symbol}")
 
 
 def render_intraday_volatility(
@@ -406,9 +684,10 @@ def render_intraday_volatility(
     est_high_2sd: float | None,
     est_low_2sd: float | None,
     has_bollinger: bool,
+    use_candlestick: bool = True,
 ):
-  """繪製當日波動圖並顯示盤中波動提醒（含 +2SD / -2SD 突破與跌破提示）"""
-  st.markdown(f"#### ⚡ {ticker_symbol} 當日波動圖與盤中提醒（{source_desc}）")
+  """使用 Plotly 繪製互動式當日波動圖並顯示盤中波動提醒"""
+  st.markdown(f"#### ⚡ {ticker_symbol} 當日互動波動圖與盤中提醒（{source_desc}）")
 
   if intra_df is None or intra_df.empty:
     st.info("目前無法取得該股票的分時波動資料（可能處於休市或資料源暫時無回應）。")
@@ -473,55 +752,133 @@ def render_intraday_volatility(
   m5.metric("布林通道狀態", bb_status_label, bb_delta)
 
   typical_price = (work["High"] + work["Low"] + work["Close"]) / 3.0
-  if "Volume" in work.columns and work["Volume"].fillna(0).sum() > 0:
+  has_volume = "Volume" in work.columns and work["Volume"].fillna(0).sum() > 0
+  if has_volume:
     vol = work["Volume"].fillna(0)
     cum_vol = vol.cumsum().replace(0, np.nan)
     vwap = (typical_price * vol).cumsum() / cum_vol
-    vwap_label = "Intraday VWAP"
+    vwap_label = "盤中均價 (VWAP)"
   else:
     vwap = typical_price.expanding().mean()
-    vwap_label = "Avg Typical Price"
+    vwap_label = "累計平均價"
 
-  x_labels = work.index.strftime("%m-%d %H:%M")
-  x_pos = np.arange(len(work))
+  time_labels = work.index.strftime("%Y-%m-%d %H:%M")
 
-  has_volume = "Volume" in work.columns and work["Volume"].fillna(0).sum() > 0
-  if has_volume:
-    fig, (ax_price, ax_vol) = plt.subplots(
-        2, 1, figsize=(14, 6), sharex=True, gridspec_kw={"height_ratios": [3, 1]}
+  fig = make_subplots(
+      rows=2 if has_volume else 1,
+      cols=1,
+      shared_xaxes=True,
+      vertical_spacing=0.06,
+      row_heights=[0.76, 0.24] if has_volume else [1.0],
+  )
+
+  if use_candlestick and {"Open", "High", "Low", "Close"}.issubset(work.columns):
+    fig.add_trace(
+        go.Candlestick(
+            x=time_labels,
+            open=work["Open"],
+            high=work["High"],
+            low=work["Low"],
+            close=work["Close"],
+            name="分時 K 棒",
+            increasing_line_color="#ef4444",
+            decreasing_line_color="#22c55e",
+        ),
+        row=1,
+        col=1,
     )
   else:
-    fig, ax_price = plt.subplots(figsize=(14, 4.5))
-    ax_vol = None
+    fig.add_trace(
+        go.Scatter(
+            x=time_labels,
+            y=work["Close"],
+            name="分時收盤價",
+            mode="lines+markers",
+            line=dict(color="#111827", width=2),
+            marker=dict(size=4),
+            hovertemplate="分時價：%{y:.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
 
-  ax_price.fill_between(
-      x_pos,
-      work["Low"],
-      work["High"],
-      color="steelblue",
-      alpha=0.18,
-      label="Bar High-Low Range",
+  fig.add_trace(
+      go.Scatter(
+          x=time_labels,
+          y=vwap,
+          name=vwap_label,
+          mode="lines",
+          line=dict(color="#d97706", width=1.6, dash="dash"),
+          hovertemplate=f"{vwap_label}：%{{y:.2f}}<extra></extra>",
+      ),
+      row=1,
+      col=1,
   )
-  ax_price.plot(x_pos, work["Close"], color="#111827", linewidth=1.8, label="Intraday Close")
-  ax_price.plot(x_pos, vwap, color="#d97706", linestyle="--", linewidth=1.4, label=vwap_label)
-  ax_price.axhline(day_high, color="#dc2626", linestyle=":", linewidth=1.2, label=f"Day High ({day_high:.2f})")
-  ax_price.axhline(day_low, color="#16a34a", linestyle=":", linewidth=1.2, label=f"Day Low ({day_low:.2f})")
+
+  # 當日高低點與歷史布林上下界參考水平線
+  fig.add_hline(
+      y=day_high,
+      line_dash="dot",
+      line_color="#dc2626",
+      line_width=1.2,
+      annotation_text=f"當日高點 {day_high:.2f}",
+      annotation_position="top left",
+      row=1,
+      col=1,
+  )
+  fig.add_hline(
+      y=day_low,
+      line_dash="dot",
+      line_color="#16a34a",
+      line_width=1.2,
+      annotation_text=f"當日低點 {day_low:.2f}",
+      annotation_position="bottom left",
+      row=1,
+      col=1,
+  )
 
   if has_bollinger and est_high_2sd is not None and est_low_2sd is not None:
-    ax_price.axhline(
-        est_high_2sd,
-        color="#991b1b",
-        linestyle="-.",
-        linewidth=1.3,
-        label=f"Hist +2SD ({est_high_2sd:.2f})",
+    fig.add_hline(
+        y=est_high_2sd,
+        line_dash="dashdot",
+        line_color="#991b1b",
+        line_width=1.3,
+        annotation_text=f"歷史 +2SD {est_high_2sd:.2f}",
+        annotation_position="top right",
+        row=1,
+        col=1,
     )
-    ax_price.axhline(
-        est_low_2sd,
-        color="#166534",
-        linestyle="-.",
-        linewidth=1.3,
-        label=f"Hist -2SD ({est_low_2sd:.2f})",
+    fig.add_hline(
+        y=est_low_2sd,
+        line_dash="dashdot",
+        line_color="#166534",
+        line_width=1.3,
+        annotation_text=f"歷史 -2SD {est_low_2sd:.2f}",
+        annotation_position="bottom right",
+        row=1,
+        col=1,
     )
+
+  if has_volume:
+    vol_colors = np.where(
+        work["Close"] >= work["Open"]
+        if "Open" in work.columns
+        else work["Close"].diff().fillna(0) >= 0,
+        "rgba(239, 68, 68, 0.65)",
+        "rgba(34, 197, 94, 0.65)",
+    )
+    fig.add_trace(
+        go.Bar(
+            x=time_labels,
+            y=work["Volume"].fillna(0),
+            name="分時成交量",
+            marker_color=vol_colors,
+            hovertemplate="成交量：%{y:,.0f}<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+    fig.update_yaxes(title_text="成交量", row=2, col=1)
 
   title_tags = []
   if alert_info["amp_exceeded"]:
@@ -532,37 +889,17 @@ def render_intraday_volatility(
     title_tags.append("BREAK -2SD")
   title_suffix = f" [{' | '.join(title_tags)}]" if title_tags else ""
 
-  ax_price.set_title(
-      f"{ticker_symbol} Intraday Volatility ({source_desc}){title_suffix}", fontsize=13
+  fig.update_layout(
+      title=f"{ticker_symbol} 當日分時波動互動圖（{source_desc}）{title_suffix}",
+      yaxis_title="價格",
+      hovermode="x unified",
+      xaxis_rangeslider_visible=False,
+      height=520 if has_volume else 410,
+      margin=dict(l=20, r=20, t=55, b=20),
+      legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
   )
-  ax_price.set_ylabel("Price")
-  ax_price.legend(loc="upper left", ncol=2)
-  ax_price.grid(True, alpha=0.3)
-
-  if ax_vol is not None:
-    colors = np.where(
-        work["Close"] >= work["Open"]
-        if "Open" in work.columns
-        else work["Close"].diff().fillna(0) >= 0,
-        "#ef4444",
-        "#22c55e",
-    )
-    ax_vol.bar(x_pos, work["Volume"].fillna(0), color=colors, alpha=0.65, width=0.65)
-    ax_vol.set_ylabel("Volume")
-    ax_vol.grid(True, alpha=0.3)
-
-  step = max(1, len(x_pos) // 10)
-  tick_idx = list(range(0, len(x_pos), step))
-  if (len(x_pos) - 1) not in tick_idx:
-    tick_idx.append(len(x_pos) - 1)
-  (ax_vol if ax_vol is not None else ax_price).set_xticks(tick_idx)
-  (ax_vol if ax_vol is not None else ax_price).set_xticklabels(
-      [x_labels[i] for i in tick_idx], rotation=25, ha="right"
-  )
-
-  plt.tight_layout()
-  st.pyplot(fig)
-  plt.close(fig)
+  fig.update_xaxes(type="category", nticks=10)
+  st.plotly_chart(fig, use_container_width=True, key=f"intra_plotly_{ticker_symbol}")
 
 
 def run_full_analysis():
@@ -598,7 +935,7 @@ def run_full_analysis():
   for idx, t in enumerate(tickers):
     progress.progress(
         idx / total_steps,
-        text=f"⏳ 正在分析 {t} 基本面、歷史區間與當日波動（{idx + 1}/{total_steps}）...",
+        text=f"⏳ 正在分析 {t} 基本面、歷史區間、三大法人與當日波動（{idx + 1}/{total_steps}）...",
     )
 
     fund_info = get_fundamental_info(t)
@@ -607,6 +944,7 @@ def run_full_analysis():
 
     hist_df = download_history_with_retry(t, start_date_str, end_date_str)
     intra_df, intra_desc = download_intraday_data(t, interval=intraday_interval)
+    inst_df, inst_desc = get_institutional_investors(t, lookback_days=int(inst_days))
 
     if hist_df.empty:
       per_ticker_results[t] = {
@@ -614,6 +952,8 @@ def run_full_analysis():
           "message": f"❌ {t} 在 {start_date_str} ~ {end_date_str} 期間無法取得歷史股價資料。",
           "intra_df": intra_df,
           "intra_desc": intra_desc,
+          "inst_df": inst_df,
+          "inst_desc": inst_desc,
       }
     else:
       summary, calc_df = compute_analysis(hist_df, window=int(window))
@@ -623,6 +963,8 @@ def run_full_analysis():
           "calc_df": calc_df,
           "intra_df": intra_df,
           "intra_desc": intra_desc,
+          "inst_df": inst_df,
+          "inst_desc": inst_desc,
       }
 
     if idx < len(tickers) - 1:
@@ -653,7 +995,7 @@ def run_full_analysis():
 
 
 def refresh_intraday_only():
-  """僅重新抓取各檔股票的當日波動資料，保留既有基本面與歷史分析結果"""
+  """僅重新抓取各檔股票的當日波動資料，保留既有基本面、三大法人與歷史分析結果"""
   bundle = st.session_state.get("analysis_bundle")
   if not bundle:
     return
@@ -683,6 +1025,7 @@ elif auto_refresh and st.session_state.get("analysis_bundle") is None:
 
 
 bundle = st.session_state.get("analysis_bundle")
+use_candlestick = chart_style.startswith("K線圖")
 
 if bundle:
   tickers = bundle["tickers"]
@@ -718,9 +1061,9 @@ if bundle:
     )
 
   st.divider()
-  st.subheader("🗂️ 多檔股票分頁詳情、當日波動圖與獨立匯出")
+  st.subheader("🗂️ 多檔股票分頁詳情、三大法人籌碼、互動波動圖與獨立匯出")
 
-  # 2. 多檔股票 Tab 分頁切換（有振幅超標或突破/跌破 ±2SD 則加上 🚨 標記）
+  # 2. 多檔股票 Tab 分頁切換
   tab_titles = []
   for t in tickers:
     res = per_ticker_results.get(t, {})
@@ -747,7 +1090,7 @@ if bundle:
 
       summary = res.get("summary", {})
 
-      # 區塊 A：當日波動圖與盤中波動提醒（含布林通道 +2SD / -2SD 突破與跌破比對）
+      # 區塊 A：當日互動波動圖與盤中波動提醒
       render_intraday_volatility(
           ticker_symbol=t,
           intra_df=res.get("intra_df", pd.DataFrame()),
@@ -756,11 +1099,21 @@ if bundle:
           est_high_2sd=summary.get("latest_est_high_val"),
           est_low_2sd=summary.get("latest_est_low_val"),
           has_bollinger=bool(summary.get("has_enough_window", False)),
+          use_candlestick=use_candlestick,
       )
 
       st.divider()
 
-      # 區塊 B：歷史極值與布林通道高低點預估
+      # 區塊 B：台股三大法人買賣超資訊與互動圖表
+      render_institutional_section(
+          ticker_symbol=t,
+          inst_df=res.get("inst_df", pd.DataFrame()),
+          inst_desc=res.get("inst_desc", "無三大法人資料"),
+      )
+
+      st.divider()
+
+      # 區塊 C：歷史極值與布林通道高低點預估（Plotly 互動圖）
       if res["status"] != "ok":
         st.warning(res["message"])
         continue
@@ -785,9 +1138,15 @@ if bundle:
             "目前僅顯示歷史極值，尚未產生完整布林通道上下界。"
         )
 
-      render_bollinger_chart(t, calc_df, window=win, end_label=end_date_str)
+      render_bollinger_chart(
+          t,
+          calc_df,
+          window=win,
+          end_label=end_date_str,
+          use_candlestick=use_candlestick,
+      )
 
-      # 區塊 C：單檔獨立匯出（排除內部數值/旗標欄位）
+      # 區塊 D：單檔獨立匯出
       internal_keys = {
           "has_enough_window",
           "latest_est_high_val",
